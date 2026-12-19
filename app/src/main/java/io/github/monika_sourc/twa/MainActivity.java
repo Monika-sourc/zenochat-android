@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -46,7 +47,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String WEB_URL = "https://monika-sourc.github.io/Zenochat/";
     private static final String API_BASE = "https://zenochat-api.noreplyinfo-pl.workers.dev";
     private static final String PREFS = "zenochat_prefs";
-    private static final String CHANNEL_ID = "zenochat_messages";
+    private static final String CHANNEL_ID = "zenochat_messages_v2";
     private static final int FILE_CHOOSER_CODE = 1001;
     private static final int PERM_REQ_CODE = 1002;
     private static final int MAX_AUTO_RETRY = 20;
@@ -248,18 +249,21 @@ public class MainActivity extends AppCompatActivity {
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    "Messages ZenoChat",
-                    NotificationManager.IMPORTANCE_HIGH
-            );
-            channel.setDescription("Notifications des nouveaux messages ZenoChat");
-            channel.enableLights(true);
-            channel.setLightColor(Color.parseColor("#4F46E5"));
-            channel.enableVibration(true);
-            channel.setVibrationPattern(new long[]{0, 300, 150, 300});
-            channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
-            if (nm != null) {
+            if (nm == null) return;
+            NotificationChannel existing = nm.getNotificationChannel(CHANNEL_ID);
+            if (existing == null) {
+                NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID,
+                        "Messages ZenoChat",
+                        NotificationManager.IMPORTANCE_HIGH
+                );
+                channel.setDescription("Notifications des nouveaux messages ZenoChat");
+                channel.enableLights(true);
+                channel.setLightColor(Color.parseColor("#4F46E5"));
+                channel.enableVibration(true);
+                channel.setVibrationPattern(new long[]{0, 400, 200, 400});
+                channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
+                channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), null);
                 nm.createNotificationChannel(channel);
             }
         }
@@ -432,7 +436,6 @@ public class MainActivity extends AppCompatActivity {
         public void syncAuth(String token, String userId) {
             if (token == null || token.isEmpty()) return;
             SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String oldToken = sp.getString("auth_token", "");
             sp.edit()
                     .putString("auth_token", token)
                     .putString("user_id", userId == null ? "" : userId)
