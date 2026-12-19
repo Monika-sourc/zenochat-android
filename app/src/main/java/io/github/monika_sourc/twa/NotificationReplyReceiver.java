@@ -34,14 +34,51 @@ public class NotificationReplyReceiver extends BroadcastReceiver {
             nm.cancel(notifId);
         }
 
-        if (chatId == null || chatId.isEmpty()) return;
-
         SharedPreferences sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String authToken = sp.getString("auth_token", null);
-        if (authToken == null || authToken.isEmpty()) return;
 
         final PendingResult pendingResult = goAsync();
 
+        // ===== Bouton "Rejeter" d'un appel entrant =====
+        if (ZenoFirebaseMessagingService.ACTION_CALL_REJECT.equals(action)) {
+            String callId = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ID);
+            if (callId == null || callId.isEmpty() || authToken == null || authToken.isEmpty()) {
+                pendingResult.finish();
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    URL url = new URL(API_BASE + "/calls");
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("PATCH");
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setRequestProperty("Authorization", "Bearer " + authToken);
+                    conn.setDoOutput(true);
+
+                    JSONObject body = new JSONObject();
+                    body.put("id", callId);
+                    body.put("status", "rejected");
+
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    conn.getResponseCode();
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                } finally {
+                    pendingResult.finish();
+                }
+            }).start();
+            return;
+        }
+
+        // Pour les messages, un chatId et un token sont nécessaires
+        if (chatId == null || chatId.isEmpty() || authToken == null || authToken.isEmpty()) {
+            pendingResult.finish();
+            return;
+        }
+
+        // ===== Réponse directe depuis la notification =====
         if (ZenoFirebaseMessagingService.ACTION_REPLY.equals(action)) {
             CharSequence replyCharSeq = getReplyText(intent);
             String replyText = replyCharSeq != null ? replyCharSeq.toString().trim() : "";
@@ -66,7 +103,6 @@ public class NotificationReplyReceiver extends BroadcastReceiver {
                     try (OutputStream os = conn.getOutputStream()) {
                         os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                     }
-
                     conn.getResponseCode();
                     conn.disconnect();
                 } catch (Exception ignored) {
@@ -75,6 +111,7 @@ public class NotificationReplyReceiver extends BroadcastReceiver {
                 }
             }).start();
 
+        // ===== Marquer comme lu =====
         } else if (ZenoFirebaseMessagingService.ACTION_MARK_READ.equals(action)) {
             new Thread(() -> {
                 try {
@@ -89,6 +126,7 @@ public class NotificationReplyReceiver extends BroadcastReceiver {
                     pendingResult.finish();
                 }
             }).start();
+
         } else {
             pendingResult.finish();
         }
