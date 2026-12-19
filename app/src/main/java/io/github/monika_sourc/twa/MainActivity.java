@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -31,6 +32,7 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 import com.google.firebase.messaging.FirebaseMessaging;
@@ -47,7 +49,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String WEB_URL = "https://monika-sourc.github.io/Zenochat/";
     private static final String API_BASE = "https://zenochat-api.noreplyinfo-pl.workers.dev";
     private static final String PREFS = "zenochat_prefs";
-    private static final String CHANNEL_ID = "zenochat_messages_v2";
+    private static final String CHANNEL_ID = "zenochat_messages";
     private static final int FILE_CHOOSER_CODE = 1001;
     private static final int PERM_REQ_CODE = 1002;
     private static final int MAX_AUTO_RETRY = 20;
@@ -233,6 +235,14 @@ public class MainActivity extends AppCompatActivity {
         return audio && cam;
     }
 
+    private boolean hasNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -280,6 +290,45 @@ public class MainActivity extends AppCompatActivity {
                 );
             }
         }
+    }
+
+    private void showLocalTestNotification() {
+        runOnUiThread(() -> {
+            createNotificationChannel();
+            if (!hasNotificationPermission()) {
+                requestNotificationPermission();
+                Toast.makeText(MainActivity.this, "Autorisez les notifications pour ZenoChat", Toast.LENGTH_LONG).show();
+            }
+
+            Intent openIntent = new Intent(MainActivity.this, MainActivity.class);
+            openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent contentIntent = PendingIntent.getActivity(this, 9999, openIntent, flags);
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_zenochat)
+                    .setColor(Color.parseColor("#4F46E5"))
+                    .setContentTitle("ZenoChat — Test")
+                    .setContentText("La notification native fonctionne ! 🎉")
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText("La notification native fonctionne ! 🎉"))
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setAutoCancel(true)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
+                    .setVibrate(new long[]{0, 400, 200, 400})
+                    .setContentIntent(contentIntent);
+
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(9999, builder.build());
+            }
+        });
     }
 
     private void initFcmToken() {
@@ -381,7 +430,11 @@ public class MainActivity extends AppCompatActivity {
         handleIntent(intent);
         String chatId = intent.getStringExtra("chat_id");
         if (chatId != null && !chatId.isEmpty() && webView != null) {
-            String js = "if(window.openChatById){window.openChatById('" + chatId.replace("'", "\\'") + "');}";
+            String safeId = chatId.replace("'", "\\'");
+            String js = "(function(){" +
+                    "if(window.ZenoOpenChat){window.ZenoOpenChat('" + safeId + "');}" +
+                    "else{location.href='" + WEB_URL + "?chat=" + Uri.encode(chatId) + "';}" +
+                    "})();";
             webView.evaluateJavascript(js, null);
         }
     }
@@ -433,6 +486,11 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void showTestNotification() {
+            showLocalTestNotification();
+        }
+
+        @JavascriptInterface
         public void syncAuth(String token, String userId) {
             if (token == null || token.isEmpty()) return;
             SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -453,7 +511,11 @@ public class MainActivity extends AppCompatActivity {
         public void openChat(final String chatId) {
             runOnUiThread(() -> {
                 if (webView != null && chatId != null && !chatId.isEmpty()) {
-                    String js = "if(window.openChatById){window.openChatById('" + chatId.replace("'", "\\'") + "');}";
+                    String safeId = chatId.replace("'", "\\'");
+                    String js = "(function(){" +
+                            "if(window.ZenoOpenChat){window.ZenoOpenChat('" + safeId + "');}" +
+                            "else{location.href='" + WEB_URL + "?chat=" + Uri.encode(chatId) + "';}" +
+                            "})();";
                     webView.evaluateJavascript(js, null);
                 }
             });
