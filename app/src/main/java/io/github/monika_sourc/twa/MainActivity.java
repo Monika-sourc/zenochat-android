@@ -13,11 +13,14 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.MediaStore;
+import android.os.Handler;
+import android.os.Looper;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -33,8 +36,6 @@ import com.google.firebase.messaging.FirebaseMessaging;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -48,10 +49,22 @@ public class MainActivity extends AppCompatActivity {
     private static final String CHANNEL_ID = "zenochat_messages";
     private static final int FILE_CHOOSER_CODE = 1001;
     private static final int PERM_REQ_CODE = 1002;
+    private static final int MAX_AUTO_RETRY = 20;
 
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
     private PermissionRequest pendingPermissionRequest;
+    private int retryCount = 0;
+    private boolean retryScheduled = false;
+
+    private final Handler syncHandler = new Handler(Looper.getMainLooper());
+    private final Runnable syncRunnable = new Runnable() {
+        @Override
+        public void run() {
+            injectTokenSync();
+            syncHandler.postDelayed(this, 1500);
+        }
+    };
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -92,7 +105,29 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    retryCount = 0;
+                    retryScheduled = false;
+                }
                 injectTokenSync();
+                initFcmToken();
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request != null && request.isForMainFrame()) {
+                    scheduleRetry();
+                }
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                super.onReceivedError(view, errorCode, description, failingUrl);
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                    scheduleRetry();
+                }
             }
         });
 
@@ -159,13 +194,34 @@ public class MainActivity extends AppCompatActivity {
 
         initFcmToken();
         handleIntent(getIntent());
+        loadStartUrl();
+    }
 
+    private void loadStartUrl() {
+        if (webView == null) return;
         String startUrl = WEB_URL;
         String chatId = getIntent().getStringExtra("chat_id");
         if (chatId != null && !chatId.isEmpty()) {
             startUrl = WEB_URL + "?chat=" + Uri.encode(chatId);
         }
         webView.loadUrl(startUrl);
+    }
+
+    private void scheduleRetry() {
+        if (webView == null) return;
+        if (retryScheduled) return;
+        if (retryCount >= MAX_AUTO_RETRY) return;
+
+        retryScheduled = true;
+        retryCount++;
+
+        webView.postDelayed(() -> {
+            retryScheduled = false;
+            if (webView == null) return;
+            if (retryCount <= MAX_AUTO_RETRY) {
+                loadStartUrl();
+            }
+        }, 1500);
     }
 
     private boolean hasMediaPermissions() {
@@ -201,9 +257,8 @@ public class MainActivity extends AppCompatActivity {
             channel.enableLights(true);
             channel.setLightColor(Color.parseColor("#4F46E5"));
             channel.enableVibration(true);
-            channel.setVibrationPattern(new long[]{200, 100, 200});
+            channel.setVibrationPattern(new long[]{0, 300, 150, 300});
             channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
-            channel.setBypassDnd(true);
             if (nm != null) {
                 nm.createNotificationChannel(channel);
             }
@@ -237,6 +292,7 @@ public class MainActivity extends AppCompatActivity {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         final String authToken = sp.getString("auth_token", null);
         if (authToken == null || authToken.isEmpty()) return;
+        if (fcmToken == null || fcmToken.isEmpty()) return;
 
         new Thread(() -> {
             try {
@@ -260,6 +316,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void injectTokenSync() {
+        if (webView == null) return;
         String js = "(function(){" +
                 "try{" +
                 "var t=localStorage.getItem('zenochat_token');" +
@@ -297,6 +354,20 @@ public class MainActivity extends AppCompatActivity {
                 conn.disconnect();
             } catch (Exception ignored) {}
         }).start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        syncHandler.removeCallbacks(syncRunnable);
+        syncHandler.post(syncRunnable);
+        injectTokenSync();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        syncHandler.removeCallbacks(syncRunnable);
     }
 
     @Override
@@ -343,6 +414,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        syncHandler.removeCallbacks(syncRunnable);
         if (webView != null) {
             webView.destroy();
         }
@@ -360,13 +432,16 @@ public class MainActivity extends AppCompatActivity {
         public void syncAuth(String token, String userId) {
             if (token == null || token.isEmpty()) return;
             SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            String oldToken = sp.getString("auth_token", "");
             sp.edit()
                     .putString("auth_token", token)
                     .putString("user_id", userId == null ? "" : userId)
                     .apply();
 
             String fcm = sp.getString("fcm_token", "");
-            if (!fcm.isEmpty()) {
+            if (fcm == null || fcm.isEmpty()) {
+                initFcmToken();
+            } else {
                 syncFcmWithBackend(fcm);
             }
         }
