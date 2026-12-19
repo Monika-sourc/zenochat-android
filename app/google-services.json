@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "634818300355",
+    "project_id": "zonachat-73541",
+    "storage_bucket": "zonachat-73541.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:634818300355:android:313486e881df8c29ce1576",
+        "android_client_info": {
+          "package_name": "io.github.monika_sourc.twa"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAHfwv4SpvcZHTfSTsIaY7regiafTZTBGY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
