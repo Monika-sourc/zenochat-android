@@ -21,7 +21,7 @@ import java.util.Map;
 
 public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
 
-    public static final String CHANNEL_ID = "zenochat_messages_v2";
+    public static final String CHANNEL_ID = "zenochat_messages";
     public static final String KEY_REPLY = "zc_direct_reply";
     public static final String ACTION_REPLY = "io.github.monika_sourc.twa.ACTION_REPLY";
     public static final String ACTION_MARK_READ = "io.github.monika_sourc.twa.ACTION_MARK_READ";
@@ -115,11 +115,9 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
                 .setContentIntent(contentIntent);
 
         if (chatId != null && !chatId.isEmpty()) {
-            int mutableFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            int replyFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                mutableFlags |= PendingIntent.FLAG_MUTABLE;
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                mutableFlags |= PendingIntent.FLAG_IMMUTABLE;
+                replyFlags |= PendingIntent.FLAG_MUTABLE;
             }
 
             RemoteInput remoteInput = new RemoteInput.Builder(KEY_REPLY)
@@ -136,7 +134,7 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
                     ctx,
                     notifId + 1,
                     replyIntent,
-                    mutableFlags
+                    replyFlags
             );
 
             NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
