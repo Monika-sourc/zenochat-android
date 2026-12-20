@@ -11,12 +11,19 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -60,6 +67,19 @@ public class MainActivity extends AppCompatActivity {
     private int retryCount = 0;
     private boolean retryScheduled = false;
 
+    // Audio (appels)
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean audioFocusActive = false;
+    private MediaPlayer ringtonePlayer;
+    private Vibrator vibrator;
+
+    // Appel entrant en attente (ouvert via notification plein écran)
+    private boolean hasIncomingCallIntent = false;
+    private String incomingCallId = null;
+    private String incomingCallerId = null;
+    private String incomingCallerName = null;
+
     private final Handler syncHandler = new Handler(Looper.getMainLooper());
     private final Runnable syncRunnable = new Runnable() {
         @Override
@@ -76,6 +96,10 @@ public class MainActivity extends AppCompatActivity {
 
         createNotificationChannel();
         requestNotificationPermission();
+        maybeRequestFullScreenIntentPermission();
+
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#070B14"));
@@ -114,6 +138,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 injectTokenSync();
                 initFcmToken();
+                dispatchPendingIncomingCall();
             }
 
             @Override
@@ -200,31 +225,36 @@ public class MainActivity extends AppCompatActivity {
         loadStartUrl();
     }
 
-    private void loadStartUrl() {
-        if (webView == null) return;
-        String startUrl = WEB_URL;
-        String chatId = getIntent().getStringExtra("chat_id");
-        if (chatId != null && !chatId.isEmpty()) {
-            startUrl = WEB_URL + "?chat=" + Uri.encode(chatId);
+    // ============================================================
+    // Gestion des permissions
+    // ============================================================
+    private void maybeRequestFullScreenIntentPermission() {
+        if (Build.VERSION.SDK_INT >= 34) { // Android 14+
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null && !nm.canUseFullScreenIntent()) {
+                    AlertDialog.Builder b = new AlertDialog.Builder(this);
+                    b.setTitle("Appels entrants");
+                    b.setMessage("Pour recevoir les appels ZenoChat en plein écran, comme WhatsApp, autorisez les notifications plein écran.");
+                    b.setPositiveButton("Autoriser", (d, w) -> {
+                        try {
+                            Intent i = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                            i.setData(Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                        } catch (Exception e) {
+                            try {
+                                Intent i2 = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                                i2.setData(Uri.parse("package:" + getPackageName()));
+                                startActivity(i2);
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                    b.setNegativeButton("Plus tard", (d, w) -> {});
+                    b.setCancelable(true);
+                    b.show();
+                }
+            } catch (Exception ignored) {}
         }
-        webView.loadUrl(startUrl);
-    }
-
-    private void scheduleRetry() {
-        if (webView == null) return;
-        if (retryScheduled) return;
-        if (retryCount >= MAX_AUTO_RETRY) return;
-
-        retryScheduled = true;
-        retryCount++;
-
-        webView.postDelayed(() -> {
-            retryScheduled = false;
-            if (webView == null) return;
-            if (retryCount <= MAX_AUTO_RETRY) {
-                loadStartUrl();
-            }
-        }, 1500);
     }
 
     private boolean hasMediaPermissions() {
@@ -256,10 +286,14 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    // ============================================================
+    // Canaux + demandes de permission
+    // ============================================================
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
+
             NotificationChannel existing = nm.getNotificationChannel(CHANNEL_ID);
             if (existing == null) {
                 NotificationChannel channel = new NotificationChannel(
@@ -275,6 +309,23 @@ public class MainActivity extends AppCompatActivity {
                 channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
                 channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), null);
                 nm.createNotificationChannel(channel);
+            }
+
+            NotificationChannel callCh = nm.getNotificationChannel("zenochat_calls");
+            if (callCh == null) {
+                callCh = new NotificationChannel(
+                        "zenochat_calls",
+                        "Appels ZenoChat",
+                        NotificationManager.IMPORTANCE_HIGH
+                );
+                callCh.setDescription("Appels entrants ZenoChat");
+                callCh.enableLights(true);
+                callCh.setLightColor(Color.parseColor("#10B981"));
+                callCh.enableVibration(true);
+                callCh.setVibrationPattern(new long[]{0, 800, 500, 800, 500, 800});
+                callCh.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
+                callCh.setSound(null, null);
+                nm.createNotificationChannel(callCh);
             }
         }
     }
@@ -292,6 +343,9 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    // ============================================================
+    // Notification de test
+    // ============================================================
     private void showLocalTestNotification() {
         runOnUiThread(() -> {
             createNotificationChannel();
@@ -331,6 +385,9 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    // ============================================================
+    // FCM
+    // ============================================================
     private void initFcmToken() {
         FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
             if (!task.isSuccessful() || task.getResult() == null) return;
@@ -382,14 +439,189 @@ public class MainActivity extends AppCompatActivity {
         webView.evaluateJavascript(js, null);
     }
 
+    // ============================================================
+    // Appels : audio focus + sonnerie + vibration
+    // ============================================================
+    private void enterCallAudioMode() {
+        try {
+            if (audioManager == null) audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager == null) return;
+
+            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            audioManager.setSpeakerphoneOn(false);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(false)
+                        .setOnAudioFocusChangeListener(focusChange -> {})
+                        .build();
+
+                audioManager.requestAudioFocus(audioFocusRequest);
+                audioFocusActive = true;
+            } else {
+                //noinspection deprecation
+                audioManager.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+                audioFocusActive = true;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void leaveCallAudioMode() {
+        try {
+            if (audioManager != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null && audioFocusActive) {
+                    audioManager.abandonAudioFocusRequest(audioFocusRequest);
+                } else if (audioFocusActive) {
+                    //noinspection deprecation
+                    audioManager.abandonAudioFocus(null);
+                }
+                audioFocusActive = false;
+                audioManager.setMode(AudioManager.MODE_NORMAL);
+                audioManager.setSpeakerphoneOn(false);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void setSpeakerphone(boolean on) {
+        try {
+            if (audioManager != null) {
+                audioManager.setSpeakerphoneOn(on);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void startIncomingRingtone() {
+        stopIncomingRingtone();
+        try {
+            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            if (soundUri == null) soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            ringtonePlayer = new MediaPlayer();
+            ringtonePlayer.setDataSource(this, soundUri);
+            ringtonePlayer.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            ringtonePlayer.setLooping(true);
+            ringtonePlayer.prepare();
+            ringtonePlayer.start();
+        } catch (Exception ignored) {}
+
+        try {
+            if (vibrator != null && vibrator.hasVibrator()) {
+                long[] pattern = new long[]{0, 800, 500, 800, 500, 800};
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                } else {
+                    //noinspection deprecation
+                    vibrator.vibrate(pattern, 0);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void stopIncomingRingtone() {
+        try {
+            if (ringtonePlayer != null) {
+                if (ringtonePlayer.isPlaying()) ringtonePlayer.stop();
+                ringtonePlayer.release();
+                ringtonePlayer = null;
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            if (vibrator != null) vibrator.cancel();
+        } catch (Exception ignored) {}
+    }
+
+    // ============================================================
+    // Navigation / intention
+    // ============================================================
+    private void loadStartUrl() {
+        if (webView == null) return;
+        String startUrl = WEB_URL;
+        String chatId = getIntent().getStringExtra("chat_id");
+        if (chatId != null && !chatId.isEmpty()) {
+            startUrl = WEB_URL + "?chat=" + Uri.encode(chatId);
+        }
+        webView.loadUrl(startUrl);
+    }
+
+    private void scheduleRetry() {
+        if (webView == null) return;
+        if (retryScheduled) return;
+        if (retryCount >= MAX_AUTO_RETRY) return;
+
+        retryScheduled = true;
+        retryCount++;
+
+        webView.postDelayed(() -> {
+            retryScheduled = false;
+            if (webView == null) return;
+            if (retryCount <= MAX_AUTO_RETRY) {
+                loadStartUrl();
+            }
+        }, 1500);
+    }
+
     private void handleIntent(Intent intent) {
         if (intent == null) return;
+
+        String callId = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ID);
+        String callAction = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ACTION);
+
+        if (callId != null && !callId.isEmpty() && "incoming".equals(callAction)) {
+            incomingCallId = callId;
+            incomingCallerId = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CHAT_ID);
+            incomingCallerName = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_SENDER_NAME);
+            hasIncomingCallIntent = true;
+
+            // Annule la notification d'appel
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(callId.hashCode());
+            } catch (Exception ignored) {}
+
+            startIncomingRingtone();
+            dispatchPendingIncomingCall();
+            return;
+        }
+
         String chatId = intent.getStringExtra("chat_id");
         String action = intent.getStringExtra("action");
 
         if ("mark_read".equals(action) && chatId != null && !chatId.isEmpty()) {
             markChatRead(chatId);
         }
+    }
+
+    private void dispatchPendingIncomingCall() {
+        if (!hasIncomingCallIntent) return;
+        if (webView == null) return;
+
+        String cid = incomingCallId;
+        String callerId = incomingCallerId;
+        String callerName = incomingCallerName;
+        if (cid == null || cid.isEmpty()) return;
+
+        final String js = "(function(){" +
+                "try{" +
+                "if(window.ZenoHandleIncomingCall){" +
+                "window.ZenoHandleIncomingCall(" +
+                "'" + cid.replace("'", "\\'") + "'," +
+                "'" + (callerId == null ? "" : callerId.replace("'", "\\'")) + "'," +
+                "'" + (callerName == null ? "" : callerName.replace("'", "\\'")) + "'" +
+                ");" +
+                "}" +
+                "}catch(e){}" +
+                "})();";
+
+        webView.evaluateJavascript(js, null);
     }
 
     private void markChatRead(String chatId) {
@@ -428,6 +660,7 @@ public class MainActivity extends AppCompatActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleIntent(intent);
+
         String chatId = intent.getStringExtra("chat_id");
         if (chatId != null && !chatId.isEmpty() && webView != null) {
             String safeId = chatId.replace("'", "\\'");
@@ -472,12 +705,17 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         syncHandler.removeCallbacks(syncRunnable);
+        stopIncomingRingtone();
+        leaveCallAudioMode();
         if (webView != null) {
             webView.destroy();
         }
         super.onDestroy();
     }
 
+    // ============================================================
+    // Pont JS
+    // ============================================================
     private class AndroidBridge {
         @JavascriptInterface
         public String getFcmToken() {
@@ -518,6 +756,56 @@ public class MainActivity extends AppCompatActivity {
                             "})();";
                     webView.evaluateJavascript(js, null);
                 }
+            });
+        }
+
+        // ===== Appels : contrôle audio natif =====
+        @JavascriptInterface
+        public void startCallAudio(final String callType) {
+            runOnUiThread(() -> {
+                stopIncomingRingtone();
+                enterCallAudioMode();
+                if ("video".equals(callType)) {
+                    setSpeakerphone(true);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopCallAudio() {
+            runOnUiThread(() -> {
+                leaveCallAudioMode();
+            });
+        }
+
+        @JavascriptInterface
+        public void setSpeaker(final boolean on) {
+            runOnUiThread(() -> setSpeakerphone(on));
+        }
+
+        @JavascriptInterface
+        public void stopIncomingRingtoneNative() {
+            runOnUiThread(() -> stopIncomingRingtone());
+        }
+
+        @JavascriptInterface
+        public void acceptIncomingCallNative() {
+            runOnUiThread(() -> {
+                stopIncomingRingtone();
+                enterCallAudioMode();
+                hasIncomingCallIntent = false;
+            });
+        }
+
+        @JavascriptInterface
+        public void rejectIncomingCallNative() {
+            runOnUiThread(() -> {
+                stopIncomingRingtone();
+                leaveCallAudioMode();
+                hasIncomingCallIntent = false;
+                incomingCallId = null;
+                incomingCallerId = null;
+                incomingCallerName = null;
             });
         }
     }
