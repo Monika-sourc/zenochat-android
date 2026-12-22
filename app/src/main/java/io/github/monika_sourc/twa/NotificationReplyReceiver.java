@@ -39,9 +39,13 @@ public class NotificationReplyReceiver extends BroadcastReceiver {
 
         final PendingResult pendingResult = goAsync();
 
-        // ===== Bouton "Rejeter" d'un appel entrant =====
+        // ===== Bouton "Décliner" d'un appel entrant =====
         if (ZenoFirebaseMessagingService.ACTION_CALL_REJECT.equals(action)) {
             String callId = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ID);
+
+            // ✅ Arrêt immédiat de la sonnerie en boucle + vibration + notification
+            IncomingCallService.stop(context, callId);
+
             if (callId == null || callId.isEmpty() || authToken == null || authToken.isEmpty()) {
                 pendingResult.finish();
                 return;
