@@ -41,6 +41,8 @@ public class IncomingCallService extends Service {
 
     public static final String ACTION_START_RINGING = "io.github.monika_sourc.twa.ACTION_START_RINGING";
     public static final String ACTION_STOP_RINGING = "io.github.monika_sourc.twa.ACTION_STOP_RINGING";
+    public static final String ACTION_CALL_REMOTE_ENDED = "io.github.monika_sourc.twa.ACTION_CALL_REMOTE_ENDED";
+    public static final String EXTRA_REMOTE_CALL_ID = "remote_call_id";
 
     public static final String CHANNEL_CALL_ID = "zenochat_calls_v3";
     private static final String API_BASE = "https://zenochat-api.noreplyinfo-pl.workers.dev";
@@ -63,9 +65,10 @@ public class IncomingCallService extends Service {
     private Runnable timeoutRunnable;
     private boolean ringing = false;
     private int currentNotifId = 0;
+    private String currentCallId = null;
 
     // ============================================================
-    // MÉTHODES STATIQUES COMPATIBLES AVEC MainActivity (843 lignes)
+    // MÉTHODES STATIQUES (appelées par MainActivity & FCM)
     // ============================================================
     public static void start(Context ctx, String callId, String callerId, String callerName,
                              String callType, String avatarColor, int notifId) {
@@ -115,7 +118,7 @@ public class IncomingCallService extends Service {
     }
 
     // ============================================================
-    // CYCLE DE VIE DU SERVICE
+    // CYCLE DE VIE
     // ============================================================
     @Override
     public void onCreate() {
@@ -128,13 +131,13 @@ public class IncomingCallService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            stopEverything(currentNotifId);
+            stopEverything(currentNotifId, currentCallId);
             return START_NOT_STICKY;
         }
 
         String action = intent.getAction();
         if (ACTION_STOP_RINGING.equals(action)) {
-            stopEverything(currentNotifId);
+            stopEverything(currentNotifId, currentCallId);
             return START_NOT_STICKY;
         }
 
@@ -148,11 +151,10 @@ public class IncomingCallService extends Service {
                     (callId != null && !callId.isEmpty()) ? callId.hashCode() : 1001);
 
             if (callId == null || callId.isEmpty()) {
-                stopEverything(notifId);
+                stopEverything(notifId, null);
                 return START_NOT_STICKY;
             }
 
-            // Si on reçoit un autre appel alors qu'un autre sonne déjà, on arrête l'ancien
             if (currentNotifId != 0 && currentNotifId != notifId) {
                 try {
                     NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -161,6 +163,7 @@ public class IncomingCallService extends Service {
             }
 
             currentNotifId = notifId;
+            currentCallId = callId;
 
             Notification notif = buildCallNotification(callId, callerId, callerName, callType, avatarColor, notifId);
             startForeground(notifId, notif);
@@ -175,7 +178,7 @@ public class IncomingCallService extends Service {
     }
 
     // ============================================================
-    // CANAL DE NOTIFICATION APPEL
+    // CANAL D'APPEL (IMPORTANCE_HIGH pour bannière heads-up)
     // ============================================================
     private void createCallChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -192,6 +195,7 @@ public class IncomingCallService extends Service {
                 ch.setDescription("Appels entrants ZenoChat");
                 ch.enableLights(true);
                 ch.setLightColor(Color.parseColor("#10B981"));
+                // Son et vibration gérés en boucle par MediaPlayer/Vibrator
                 ch.enableVibration(false);
                 ch.setSound(null, null);
                 ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -352,7 +356,7 @@ public class IncomingCallService extends Service {
     }
 
     // ============================================================
-    // SURVEILLANCE DE L'APPEL (arrêt si annulé / rejeté / décroché)
+    // SURVEILLANCE DE L'APPEL
     // ============================================================
     private void startPollingCallStatus(String callId, int notifId) {
         if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
@@ -410,7 +414,7 @@ public class IncomingCallService extends Service {
                     } catch (Exception ignored) {}
 
                     if (shouldStop) {
-                        mainHandler.post(() -> stopEverything(notifId));
+                        mainHandler.post(() -> stopEverything(notifId, callId));
                     } else if (ringing) {
                         mainHandler.postDelayed(this, POLL_INTERVAL_MS);
                     }
@@ -419,16 +423,28 @@ public class IncomingCallService extends Service {
         };
         mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS);
 
-        timeoutRunnable = () -> stopEverything(notifId);
+        timeoutRunnable = () -> stopEverything(notifId, callId);
         mainHandler.postDelayed(timeoutRunnable, MAX_RING_DURATION_MS);
     }
 
-    private void stopEverything(int notifId) {
+    private void stopEverything(int notifId, String callId) {
         stopRingtoneAndVibrationOnly();
         if (mainHandler != null) {
             if (pollRunnable != null) mainHandler.removeCallbacks(pollRunnable);
             if (timeoutRunnable != null) mainHandler.removeCallbacks(timeoutRunnable);
         }
+
+        // ✅ Prévient MainActivity que l'appel s'est terminé à distance
+        //    (pour désactiver showWhenLocked et éviter d'afficher la discussion sur lockscreen)
+        if (callId != null && !callId.isEmpty()) {
+            try {
+                Intent endIntent = new Intent(ACTION_CALL_REMOTE_ENDED);
+                endIntent.setPackage(getPackageName());
+                endIntent.putExtra(EXTRA_REMOTE_CALL_ID, callId);
+                sendBroadcast(endIntent);
+            } catch (Exception ignored) {}
+        }
+
         try {
             if (notifId != 0) {
                 NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
