@@ -98,6 +98,11 @@ public class MainActivity extends AppCompatActivity {
         requestNotificationPermission();
         maybeRequestFullScreenIntentPermission();
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
+
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
@@ -229,7 +234,7 @@ public class MainActivity extends AppCompatActivity {
     // Gestion des permissions
     // ============================================================
     private void maybeRequestFullScreenIntentPermission() {
-        if (Build.VERSION.SDK_INT >= 34) { // Android 14+
+        if (Build.VERSION.SDK_INT >= 34) {
             try {
                 NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null && !nm.canUseFullScreenIntent()) {
@@ -311,31 +316,11 @@ public class MainActivity extends AppCompatActivity {
                 nm.createNotificationChannel(channel);
             }
 
-            // Canal appels v3 : silencieux (son + vibration en boucle gérés par IncomingCallService)
-            NotificationChannel callCh = nm.getNotificationChannel(ZenoFirebaseMessagingService.CHANNEL_CALL_ID);
-            if (callCh == null) {
-                callCh = new NotificationChannel(
-                        ZenoFirebaseMessagingService.CHANNEL_CALL_ID,
-                        "Appels ZenoChat",
-                        NotificationManager.IMPORTANCE_HIGH
-                );
-                callCh.setDescription("Appels entrants ZenoChat");
-                callCh.enableLights(true);
-                callCh.setLightColor(Color.parseColor("#10B981"));
-                callCh.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
-                callCh.enableVibration(false);
-                callCh.setSound(null, null);
-                nm.createNotificationChannel(callCh);
-            }
-
-            // Nettoyage des anciens canaux
             try {
-                if (nm.getNotificationChannel("zenochat_calls") != null) {
-                    nm.deleteNotificationChannel("zenochat_calls");
-                }
-                if (nm.getNotificationChannel("zenochat_calls_v2") != null) {
-                    nm.deleteNotificationChannel("zenochat_calls_v2");
-                }
+                NotificationChannel old1 = nm.getNotificationChannel("zenochat_calls");
+                if (old1 != null) nm.deleteNotificationChannel("zenochat_calls");
+                NotificationChannel old2 = nm.getNotificationChannel("zenochat_calls_v2");
+                if (old2 != null) nm.deleteNotificationChannel("zenochat_calls_v2");
             } catch (Exception ignored) {}
         }
     }
@@ -506,37 +491,6 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {}
     }
 
-    // Conservé pour compatibilité (mais plus utilisé au démarrage d'appel :
-    // c'est IncomingCallService qui joue la sonnerie en boucle)
-    private void startIncomingRingtone() {
-        stopIncomingRingtone();
-        try {
-            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-            if (soundUri == null) soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-            ringtonePlayer = new MediaPlayer();
-            ringtonePlayer.setDataSource(this, soundUri);
-            ringtonePlayer.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build());
-            ringtonePlayer.setLooping(true);
-            ringtonePlayer.prepare();
-            ringtonePlayer.start();
-        } catch (Exception ignored) {}
-
-        try {
-            if (vibrator != null && vibrator.hasVibrator()) {
-                long[] pattern = new long[]{0, 800, 500, 800, 500, 800};
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                } else {
-                    //noinspection deprecation
-                    vibrator.vibrate(pattern, 0);
-                }
-            }
-        } catch (Exception ignored) {}
-    }
-
     private void stopIncomingRingtone() {
         try {
             if (ringtonePlayer != null) {
@@ -593,15 +547,8 @@ public class MainActivity extends AppCompatActivity {
             incomingCallerName = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_SENDER_NAME);
             hasIncomingCallIntent = true;
 
-            // Annule la notification d'appel affichée (le service foreground garde la bannière)
-            try {
-                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) nm.cancel(callId.hashCode());
-            } catch (Exception ignored) {}
-
-            // ✅ NE PAS appeler startIncomingRingtone() ici :
-            //    IncomingCallService joue déjà la sonnerie en boucle.
-            //    On évite ainsi le double son.
+            IncomingCallService.stop(MainActivity.this, incomingCallId);
+            stopIncomingRingtone();
             dispatchPendingIncomingCall();
             return;
         }
@@ -719,6 +666,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         syncHandler.removeCallbacks(syncRunnable);
+        if (incomingCallId != null && !incomingCallId.isEmpty()) {
+            IncomingCallService.stop(MainActivity.this, incomingCallId);
+        } else {
+            IncomingCallService.stop(MainActivity.this);
+        }
         stopIncomingRingtone();
         leaveCallAudioMode();
         if (webView != null) {
@@ -777,10 +729,7 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void startCallAudio(final String callType) {
             runOnUiThread(() -> {
-                // ✅ Stoppe toute sonnerie en cours (appel accepté ou sortant)
-                if (incomingCallId != null) {
-                    IncomingCallService.stop(MainActivity.this, incomingCallId);
-                }
+                IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
                 enterCallAudioMode();
                 if ("video".equals(callType)) {
@@ -792,6 +741,7 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void stopCallAudio() {
             runOnUiThread(() -> {
+                IncomingCallService.stop(MainActivity.this, incomingCallId);
                 leaveCallAudioMode();
             });
         }
@@ -804,9 +754,7 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void stopIncomingRingtoneNative() {
             runOnUiThread(() -> {
-                if (incomingCallId != null) {
-                    IncomingCallService.stop(MainActivity.this, incomingCallId);
-                }
+                IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
             });
         }
@@ -814,10 +762,7 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void acceptIncomingCallNative() {
             runOnUiThread(() -> {
-                // ✅ Arrête la sonnerie en boucle + retire la bannière
-                if (incomingCallId != null) {
-                    IncomingCallService.stop(MainActivity.this, incomingCallId);
-                }
+                IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
                 enterCallAudioMode();
                 hasIncomingCallIntent = false;
@@ -827,10 +772,7 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void rejectIncomingCallNative() {
             runOnUiThread(() -> {
-                // ✅ Arrête la sonnerie en boucle + retire la bannière
-                if (incomingCallId != null) {
-                    IncomingCallService.stop(MainActivity.this, incomingCallId);
-                }
+                IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
                 leaveCallAudioMode();
                 hasIncomingCallIntent = false;
