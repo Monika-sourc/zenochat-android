@@ -38,12 +38,16 @@
         android:usesCleartextTraffic="true"
         android:hardwareAccelerated="true">
 
+        <!--
+            ✅ FIX SÉCURITÉ (point 4) :
+            showWhenLocked et turnScreenOn NE SONT PLUS dans le manifest.
+            L'activité ne s'affiche donc JAMAIS sur l'écran verrouillé pour une discussion.
+            Ces options sont activées dynamiquement dans MainActivity uniquement pendant un appel.
+        -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
-            android:showWhenLocked="true"
-            android:turnScreenOn="true"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
             android:theme="@style/Theme.ZenoChat">
             <intent-filter>
@@ -60,7 +64,7 @@
             </intent-filter>
         </service>
 
-        <!-- ✅ Service de sonnerie d'appel en boucle (écran verrouillé + déverrouillé) -->
+        <!-- ✅ Service de sonnerie d'appel en boucle (verrouillé + déverrouillé) -->
         <service
             android:name=".IncomingCallService"
             android:exported="false"
