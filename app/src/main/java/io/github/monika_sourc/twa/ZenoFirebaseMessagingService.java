@@ -28,8 +28,8 @@ import java.util.Map;
 public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
 
     public static final String CHANNEL_ID = "zenochat_messages";
-    // ✅ v2 : nouveau channel ID pour forcer Android à recréer le canal avec sonnerie + vibration
-    public static final String CHANNEL_CALL_ID = "zenochat_calls_v2";
+    // ✅ Canal d'appel géré par IncomingCallService (zenochat_calls_v3)
+    public static final String CHANNEL_CALL_ID = IncomingCallService.CHANNEL_CALL_ID;
     public static final String KEY_REPLY = "zc_direct_reply";
     public static final String ACTION_REPLY = "io.github.monika_sourc.twa.ACTION_REPLY";
     public static final String ACTION_MARK_READ = "io.github.monika_sourc.twa.ACTION_MARK_READ";
@@ -72,39 +72,13 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
                 nm.createNotificationChannel(msgCh);
             }
 
-            // ===== Canal appels v2 : sonnerie système + vibration =====
-            NotificationChannel callCh = nm.getNotificationChannel(CHANNEL_CALL_ID);
-            if (callCh == null) {
-                callCh = new NotificationChannel(
-                        CHANNEL_CALL_ID,
-                        "Appels ZenoChat",
-                        NotificationManager.IMPORTANCE_HIGH
-                );
-                callCh.setDescription("Appels entrants ZenoChat");
-                callCh.enableLights(true);
-                callCh.setLightColor(Color.parseColor("#10B981"));
-                callCh.enableVibration(true);
-                callCh.setVibrationPattern(new long[]{0, 800, 500, 800, 500, 800});
-                callCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-
-                // Sonnerie système + AudioAttributes RINGTONE
-                Uri ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                if (ringtone == null) {
-                    ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-                }
-                AudioAttributes callAudioAttrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build();
-                callCh.setSound(ringtone, callAudioAttrs);
-
-                nm.createNotificationChannel(callCh);
-            }
-
-            // Nettoyage de l'ancien canal silencieux (inoffensif)
+            // ===== Nettoyage des anciens canaux d'appel =====
+            // Le canal d'appel actuel (zenochat_calls_v3) est créé par IncomingCallService.
             try {
-                NotificationChannel old = nm.getNotificationChannel("zenochat_calls");
-                if (old != null) nm.deleteNotificationChannel("zenochat_calls");
+                NotificationChannel old1 = nm.getNotificationChannel("zenochat_calls");
+                if (old1 != null) nm.deleteNotificationChannel("zenochat_calls");
+                NotificationChannel old2 = nm.getNotificationChannel("zenochat_calls_v2");
+                if (old2 != null) nm.deleteNotificationChannel("zenochat_calls_v2");
             } catch (Exception ignored) {}
         }
     }
@@ -125,9 +99,7 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
         String callerName = data.get("callerName");
         String callType = data.get("callType");
 
-        // ✅ FIX v5 : routage ULTRA-ROBUSTE — 4 critères au lieu d'1 seul.
-        //    Si N'IMPORTE LEQUEL est présent → c'est un appel.
-        //    Impossible que l'appel soit pris pour un message.
+        // Routage ultra-robuste — 4 critères : si l'un est présent → c'est un appel
         boolean isCall = "call".equals(type)
                 || (callId != null && !callId.isEmpty())
                 || "incoming".equals(action)
@@ -143,7 +115,9 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
     }
 
     // ============================================================
-    // APPEL ENTRANT — style WhatsApp (bannière + sonnerie + vibration)
+    // APPEL ENTRANT — délègue à IncomingCallService
+    // (sonnerie en boucle + vibration + bannière + boutons + arrêt
+    //  automatique si l'appel est annulé/rejeté/décroché)
     // ============================================================
     private void handleIncomingCall(Map<String, String> data) {
         String callId = data.get("callId");
@@ -157,70 +131,15 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
         int notifId = callId.hashCode();
         Context ctx = getApplicationContext();
 
-        // Intent principal (ouvre l'écran d'appel en plein écran)
-        Intent fullIntent = new Intent(ctx, MainActivity.class);
-        fullIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        fullIntent.putExtra(EXTRA_CALL_ID, callId);
-        fullIntent.putExtra(EXTRA_CHAT_ID, callerId);
-        fullIntent.putExtra(EXTRA_SENDER_NAME, callerName);
-        fullIntent.putExtra(EXTRA_CALL_ACTION, "incoming");
-
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            piFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
-        PendingIntent fullScreenPi = PendingIntent.getActivity(ctx, notifId, fullIntent, piFlags);
-
-        // Bouton "Décliner"
-        Intent rejectIntent = new Intent(ctx, NotificationReplyReceiver.class);
-        rejectIntent.setAction(ACTION_CALL_REJECT);
-        rejectIntent.putExtra(EXTRA_CALL_ID, callId);
-        rejectIntent.putExtra(EXTRA_NOTIF_ID, notifId);
-        PendingIntent rejectPi = PendingIntent.getBroadcast(ctx, notifId + 1, rejectIntent, piFlags);
-
-        String title = (callerName != null && !callerName.isEmpty()) ? callerName : "ZenoChat";
-        boolean isVideo = "video".equals(callType);
-        String body = isVideo ? "📹 Appel vidéo entrant" : "📞 Appel vocal entrant";
-        String acceptLabel = isVideo ? "Vidéo" : "Audio";
-
-        // Avatar circulaire avec initiales
-        Bitmap avatarBmp = buildAvatarBitmap(title, avatarColor);
-
-        // Sonnerie + vibration explicites (compat Android 7 + 8+)
-        Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-        if (soundUri == null) {
-            soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-        }
-        long[] vibratePattern = new long[]{0, 800, 500, 800, 500, 800};
-
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_CALL_ID)
-                .setSmallIcon(R.drawable.ic_stat_zenochat)
-                .setLargeIcon(avatarBmp)
-                .setColor(Color.parseColor("#10B981"))
-                .setContentTitle(title)
-                .setContentText(body)
-                .setTicker(title + " — " + body)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .setFullScreenIntent(fullScreenPi, true)   // plein écran si verrouillé, bannière sinon
-                .setContentIntent(fullScreenPi)
-                .setWhen(System.currentTimeMillis())
-                .setShowWhen(true)
-                .setSound(soundUri)                         // compat Android 7
-                .setVibrate(vibratePattern)                 // compat Android 7
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .addAction(R.drawable.ic_stat_zenochat, "Décliner", rejectPi)
-                .addAction(R.drawable.ic_stat_zenochat, acceptLabel, fullScreenPi);
-
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.notify(notifId, builder.build());
-        }
+        IncomingCallService.start(
+                ctx,
+                callId,
+                callerId,
+                callerName,
+                callType,
+                avatarColor,
+                notifId
+        );
     }
 
     // ============================================================
