@@ -6,18 +6,18 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <!-- Notifications -->
+    <!-- Notifications & réveil -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- Micro / Caméra -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Appels entrants plein écran + sonnerie en boucle -->
-    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- Service avant-plan pour sonnerie en boucle -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -39,10 +39,10 @@
         android:hardwareAccelerated="true">
 
         <!--
-            ✅ FIX SÉCURITÉ (point 4) :
-            showWhenLocked et turnScreenOn NE SONT PLUS dans le manifest.
-            L'activité ne s'affiche donc JAMAIS sur l'écran verrouillé pour une discussion.
-            Ces options sont activées dynamiquement dans MainActivity uniquement pendant un appel.
+            SÉCURITÉ : aucun showWhenLocked ni turnScreenOn ici.
+            La discussion ne peut donc JAMAIS s'afficher sur l'écran verrouillé.
+            L'appel entrant sonne/vibre et affiche une bannière sur l'écran verrouillé,
+            et l'utilisateur doit déverrouiller le téléphone pour répondre.
         -->
         <activity
             android:name=".MainActivity"
@@ -64,7 +64,7 @@
             </intent-filter>
         </service>
 
-        <!-- ✅ Service de sonnerie d'appel en boucle (verrouillé + déverrouillé) -->
+        <!-- Service de sonnerie d'appel en boucle -->
         <service
             android:name=".IncomingCallService"
             android:exported="false"
