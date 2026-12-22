@@ -6,8 +6,14 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.media.AudioAttributes;
 import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 
 import androidx.annotation.NonNull;
@@ -22,7 +28,8 @@ import java.util.Map;
 public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
 
     public static final String CHANNEL_ID = "zenochat_messages";
-    public static final String CHANNEL_CALL_ID = "zenochat_calls";
+    // ✅ NOUVEAU channel ID pour forcer Android à recréer le canal avec son + vibration
+    public static final String CHANNEL_CALL_ID = "zenochat_calls_v2";
     public static final String KEY_REPLY = "zc_direct_reply";
     public static final String ACTION_REPLY = "io.github.monika_sourc.twa.ACTION_REPLY";
     public static final String ACTION_MARK_READ = "io.github.monika_sourc.twa.ACTION_MARK_READ";
@@ -44,6 +51,7 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
 
+            // ===== Canal messages (inchangé) =====
             NotificationChannel msgCh = nm.getNotificationChannel(CHANNEL_ID);
             if (msgCh == null) {
                 msgCh = new NotificationChannel(
@@ -61,6 +69,7 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
                 nm.createNotificationChannel(msgCh);
             }
 
+            // ===== Canal appels v2 : AVEC sonnerie + vibration =====
             NotificationChannel callCh = nm.getNotificationChannel(CHANNEL_CALL_ID);
             if (callCh == null) {
                 callCh = new NotificationChannel(
@@ -74,9 +83,26 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
                 callCh.enableVibration(true);
                 callCh.setVibrationPattern(new long[]{0, 800, 500, 800, 500, 800});
                 callCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                callCh.setSound(null, null);
+
+                // ✅ Sonnerie système + AudioAttributes RINGTONE
+                Uri ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                if (ringtone == null) {
+                    ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                }
+                AudioAttributes callAudioAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                callCh.setSound(ringtone, callAudioAttrs);
+
                 nm.createNotificationChannel(callCh);
             }
+
+            // Nettoyage de l'ancien canal silencieux (optionnel, inoffensif)
+            try {
+                NotificationChannel old = nm.getNotificationChannel("zenochat_calls");
+                if (old != null) nm.deleteNotificationChannel("zenochat_calls");
+            } catch (Exception ignored) {}
         }
     }
 
@@ -96,20 +122,26 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
         handleMessageNotification(remoteMessage, data);
     }
 
+    // ============================================================
+    // APPEL ENTRANT — style WhatsApp (bannière + sonnerie + vibration)
+    // ============================================================
     private void handleIncomingCall(Map<String, String> data) {
         String callId = data.get("callId");
         String callerId = data.get("callerId");
         String callerName = data.get("callerName");
         String callType = data.get("callType");
+        String avatarColor = data.get("avatarColor"); // optionnel (envoyé par worker v4+)
 
         if (callId == null || callId.isEmpty()) return;
 
         int notifId = callId.hashCode();
-
         Context ctx = getApplicationContext();
 
+        // ===== Intent principal (ouvre l'écran d'appel en plein écran) =====
         Intent fullIntent = new Intent(ctx, MainActivity.class);
-        fullIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        fullIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         fullIntent.putExtra(EXTRA_CALL_ID, callId);
         fullIntent.putExtra(EXTRA_CHAT_ID, callerId);
         fullIntent.putExtra(EXTRA_SENDER_NAME, callerName);
@@ -121,6 +153,7 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
         }
         PendingIntent fullScreenPi = PendingIntent.getActivity(ctx, notifId, fullIntent, piFlags);
 
+        // ===== Bouton "Décliner" =====
         Intent rejectIntent = new Intent(ctx, NotificationReplyReceiver.class);
         rejectIntent.setAction(ACTION_CALL_REJECT);
         rejectIntent.putExtra(EXTRA_CALL_ID, callId);
@@ -128,24 +161,41 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
         PendingIntent rejectPi = PendingIntent.getBroadcast(ctx, notifId + 1, rejectIntent, piFlags);
 
         String title = (callerName != null && !callerName.isEmpty()) ? callerName : "ZenoChat";
-        String body = "video".equals(callType) ? "Appel vidéo entrant..." : "Appel audio entrant...";
+        boolean isVideo = "video".equals(callType);
+        String body = isVideo ? "📹 Appel vidéo entrant" : "📞 Appel vocal entrant";
+        String acceptLabel = isVideo ? "Vidéo" : "Audio";
+
+        // ===== Avatar circulaire avec initiales =====
+        Bitmap avatarBmp = buildAvatarBitmap(title, avatarColor);
+
+        // ===== Sonnerie + vibration explicites (compat Android 7 + 8+) =====
+        Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+        if (soundUri == null) {
+            soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        }
+        long[] vibratePattern = new long[]{0, 800, 500, 800, 500, 800};
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_CALL_ID)
                 .setSmallIcon(R.drawable.ic_stat_zenochat)
+                .setLargeIcon(avatarBmp)
                 .setColor(Color.parseColor("#10B981"))
                 .setContentTitle(title)
                 .setContentText(body)
+                .setTicker(title + " — " + body)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(true)
                 .setAutoCancel(false)
-                .setFullScreenIntent(fullScreenPi, true)
+                .setFullScreenIntent(fullScreenPi, true)   // ⚡ plein écran si verrouillé, bannière sinon
                 .setContentIntent(fullScreenPi)
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
-                .addAction(R.drawable.ic_stat_zenochat, "Rejeter", rejectPi)
-                .addAction(R.drawable.ic_stat_zenochat, "Répondre", fullScreenPi);
+                .setSound(soundUri)                         // compat Android 7
+                .setVibrate(vibratePattern)                 // compat Android 7
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .addAction(R.drawable.ic_stat_zenochat, "Décliner", rejectPi)
+                .addAction(R.drawable.ic_stat_zenochat, acceptLabel, fullScreenPi);
 
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
@@ -153,6 +203,53 @@ public class ZenoFirebaseMessagingService extends FirebaseMessagingService {
         }
     }
 
+    // ===== Génère un Bitmap circulaire avec initiales (façon avatar) =====
+    private Bitmap buildAvatarBitmap(String name, String colorHex) {
+        final int SIZE = 256;
+        Bitmap bmp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+
+        int bgColor;
+        try {
+            if (colorHex != null && !colorHex.isEmpty()) {
+                bgColor = Color.parseColor(colorHex);
+            } else {
+                bgColor = Color.parseColor("#4f46e5");
+            }
+        } catch (Exception e) {
+            bgColor = Color.parseColor("#4f46e5");
+        }
+
+        Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bgPaint.setColor(bgColor);
+        canvas.drawCircle(SIZE / 2f, SIZE / 2f, SIZE / 2f, bgPaint);
+
+        String initials = computeInitials(name);
+        Paint txtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        txtPaint.setColor(Color.WHITE);
+        txtPaint.setTextAlign(Paint.Align.CENTER);
+        txtPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        txtPaint.setTextSize(SIZE * 0.42f);
+        Paint.FontMetrics fm = txtPaint.getFontMetrics();
+        float cy = SIZE / 2f - (fm.ascent + fm.descent) / 2f;
+        canvas.drawText(initials, SIZE / 2f, cy, txtPaint);
+
+        return bmp;
+    }
+
+    private String computeInitials(String name) {
+        if (name == null || name.trim().isEmpty()) return "?";
+        String[] parts = name.trim().split("\\s+");
+        if (parts.length == 1) {
+            String p = parts[0];
+            return p.substring(0, Math.min(2, p.length())).toUpperCase();
+        }
+        return ("" + parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
+    }
+
+    // ============================================================
+    // NOTIFICATIONS MESSAGES (inchangé)
+    // ============================================================
     private void handleMessageNotification(RemoteMessage remoteMessage, Map<String, String> data) {
         String chatId = data.get("chatId");
         String senderName = data.get("senderName");
