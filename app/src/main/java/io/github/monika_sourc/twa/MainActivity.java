@@ -95,7 +95,7 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 
-    // ✅ Reçoit le broadcast du service quand un appel se termine à distance (annulé, manqué, rejeté)
+    // Reçoit le broadcast du service quand un appel se termine à distance (annulé, manqué, rejeté)
     private final BroadcastReceiver callEndedReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -124,9 +124,8 @@ public class MainActivity extends AppCompatActivity {
         requestNotificationPermission();
         maybeRequestFullScreenIntentPermission();
 
-        // ⚠️ IMPORTANT : ne JAMAIS appeler setShowWhenLocked(true) ici.
-        // On l'active UNIQUEMENT quand un appel est en cours (voir handleIntent).
-        // Sinon la discussion s'afficherait au-dessus de l'écran verrouillé (dangereux).
+        // IMPORTANT : ne jamais activer showWhenLocked ici.
+        // Uniquement pendant un appel (voir handleIntent).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(false);
             setTurnScreenOn(false);
@@ -135,7 +134,6 @@ public class MainActivity extends AppCompatActivity {
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
-        // Enregistre le receiver pour la fin d'appel distant
         try {
             IntentFilter filter = new IntentFilter(IncomingCallService.ACTION_CALL_REMOTE_ENDED);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -270,7 +268,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ============================================================
-    // DEMANDE DES PERMISSIONS — VERSION ROBUSTE
+    // DEMANDE DES PERMISSIONS
     // ============================================================
     private void requestNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
@@ -287,7 +285,6 @@ public class MainActivity extends AppCompatActivity {
             boolean canAsk = ActivityCompat.shouldShowRequestPermissionRationale(
                     this, Manifest.permission.POST_NOTIFICATIONS);
             if (!canAsk) {
-                // Refusée définitivement → le dialog settings sera affiché dans onResume
                 return;
             }
         } else {
@@ -404,11 +401,9 @@ public class MainActivity extends AppCompatActivity {
         }
         if (requestCode == NOTIF_PERM_REQ_CODE) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                // Permission accordée → reset flag pour futures demandes
                 SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
                 prefs.edit().putBoolean("asked_notif_perm", false).apply();
             }
-            // Si refusée : hasAsked reste true. Au prochain lancement → dialogue settings
         }
     }
 
@@ -651,7 +646,6 @@ public class MainActivity extends AppCompatActivity {
         String callAction = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ACTION);
 
         if (callId != null && !callId.isEmpty() && "incoming".equals(callAction)) {
-            // ✅ Appel entrant → activer showWhenLocked
             isCallActive = true;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true);
@@ -668,8 +662,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        // ✅ Intent NON-appel : si aucun appel actif, désactiver showWhenLocked
-        //    → la discussion ne s'affiche plus jamais sur l'écran verrouillé
+        // Pour tout autre intent (message, ouverture normale), désactiver showWhenLocked
         if (!isCallActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(false);
             setTurnScreenOn(false);
@@ -731,7 +724,6 @@ public class MainActivity extends AppCompatActivity {
         syncHandler.post(syncRunnable);
         injectTokenSync();
 
-        // Vérifie l'état des permissions
         checkNotificationPermissionOnResume();
         maybeRequestFullScreenIntentPermission();
     }
