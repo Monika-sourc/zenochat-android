@@ -22,7 +22,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Vibrator;
-import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -79,7 +78,6 @@ public class MainActivity extends AppCompatActivity {
     private String incomingCallerName = null;
 
     private boolean notifDialogShownThisSession = false;
-    private boolean fullScreenDialogShownThisSession = false;
 
     private final Handler syncHandler = new Handler(Looper.getMainLooper());
     private final Runnable syncRunnable = new Runnable() {
@@ -96,9 +94,8 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
 
         createNotificationChannel();
-        maybeRequestFullScreenIntentPermission();
 
-        // ✅ SÉCURITÉ : ne jamais afficher par-dessus l'écran verrouillé
+        // Sécurité : ne jamais autoriser l'affichage par-dessus l'écran verrouillé
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(false);
             setTurnScreenOn(false);
@@ -232,81 +229,43 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ============================================================
-    // DEMANDE D'AUTORISATION NOTIFICATIONS — SIMPLE ET PROPRE
+    // DEMANDE D'AUTORISATION NOTIFICATIONS — SIMPLE
     // ============================================================
     private void askNotificationPermissionWithDialog() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 == PackageManager.PERMISSION_GRANTED) {
             return;
         }
+
         if (notifDialogShownThisSession) return;
         notifDialogShownThisSession = true;
 
+        // Si l'utilisateur a déjà refusé définitivement, on n'insiste pas avec un dialogue bloquant
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean askedBefore = prefs.getBoolean("asked_notif_perm", false);
+        boolean canAsk = ActivityCompat.shouldShowRequestPermissionRationale(
+                this, Manifest.permission.POST_NOTIFICATIONS);
+
+        if (askedBefore && !canAsk) {
+            // Refus définitif : on ne montre rien de plus (l'utilisateur peut toujours activer dans les paramètres Android s'il change d'avis)
+            return;
+        }
+
         new AlertDialog.Builder(this)
                 .setTitle("Autorisation")
-                .setMessage("ZenoChat a besoin de votre autorisation pour vous envoyer des notifications d'appels et de messages.")
+                .setMessage("ZenoChat a besoin de votre autorisation pour vous envoyer des notifications (messages et appels).")
                 .setPositiveButton("Autoriser", (d, w) -> {
-                    SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-                    boolean asked = prefs.getBoolean("asked_notif_perm", false);
-                    boolean canAsk = ActivityCompat.shouldShowRequestPermissionRationale(
-                            MainActivity.this, Manifest.permission.POST_NOTIFICATIONS);
-
-                    if (asked && !canAsk) {
-                        // Déjà refusée définitivement → ouvrir directement les paramètres système
-                        try {
-                            Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-                            i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
-                            startActivity(i);
-                        } catch (Exception e) {
-                            try {
-                                Intent i2 = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                                i2.setData(Uri.parse("package:" + getPackageName()));
-                                startActivity(i2);
-                            } catch (Exception ignored) {}
-                        }
-                    } else {
-                        prefs.edit().putBoolean("asked_notif_perm", true).apply();
-                        ActivityCompat.requestPermissions(
-                                MainActivity.this,
-                                new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                                NOTIF_PERM_REQ_CODE
-                        );
-                    }
+                    prefs.edit().putBoolean("asked_notif_perm", true).apply();
+                    ActivityCompat.requestPermissions(
+                            MainActivity.this,
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            NOTIF_PERM_REQ_CODE
+                    );
                 })
                 .setNegativeButton("Plus tard", (d, w) -> {})
                 .show();
-    }
-
-    private void maybeRequestFullScreenIntentPermission() {
-        if (Build.VERSION.SDK_INT >= 34) {
-            try {
-                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null && !nm.canUseFullScreenIntent()) {
-                    if (fullScreenDialogShownThisSession) return;
-                    fullScreenDialogShownThisSession = true;
-
-                    new AlertDialog.Builder(this)
-                            .setTitle("Appels entrants")
-                            .setMessage("Autorisez les notifications plein écran pour recevoir les appels ZenoChat.")
-                            .setPositiveButton("Autoriser", (d, w) -> {
-                                try {
-                                    Intent i = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
-                                    i.setData(Uri.parse("package:" + getPackageName()));
-                                    startActivity(i);
-                                } catch (Exception e) {
-                                    try {
-                                        Intent i2 = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                                        i2.setData(Uri.parse("package:" + getPackageName()));
-                                        startActivity(i2);
-                                    } catch (Exception ignored) {}
-                                }
-                            })
-                            .setNegativeButton("Plus tard", (d, w) -> {})
-                            .show();
-                }
-            } catch (Exception ignored) {}
-        }
     }
 
     private boolean hasMediaPermissions() {
@@ -657,7 +616,7 @@ public class MainActivity extends AppCompatActivity {
         syncHandler.post(syncRunnable);
         injectTokenSync();
 
-        // Demande propre de permission notifications (sans dialogue "Ouvrir les paramètres")
+        // Un seul dialogue simple "Autorisation" -> bouton "Autoriser" -> demande native
         askNotificationPermissionWithDialog();
     }
 
@@ -717,6 +676,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         syncHandler.removeCallbacks(syncRunnable);
+
         if (incomingCallId != null && !incomingCallId.isEmpty()) {
             IncomingCallService.stop(MainActivity.this, incomingCallId);
         } else {
