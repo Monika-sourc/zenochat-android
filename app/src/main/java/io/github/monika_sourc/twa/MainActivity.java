@@ -6,8 +6,10 @@ import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -21,7 +23,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
@@ -59,6 +60,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String CHANNEL_ID = "zenochat_messages";
     private static final int FILE_CHOOSER_CODE = 1001;
     private static final int PERM_REQ_CODE = 1002;
+    private static final int NOTIF_PERM_REQ_CODE = 2001;
     private static final int MAX_AUTO_RETRY = 20;
 
     private WebView webView;
@@ -67,18 +69,22 @@ public class MainActivity extends AppCompatActivity {
     private int retryCount = 0;
     private boolean retryScheduled = false;
 
-    // Audio (appels)
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean audioFocusActive = false;
     private MediaPlayer ringtonePlayer;
     private Vibrator vibrator;
 
-    // Appel entrant en attente (ouvert via notification plein écran)
+    // État d'appel courant (pour showWhenLocked conditionnel)
+    private volatile boolean isCallActive = false;
     private boolean hasIncomingCallIntent = false;
     private String incomingCallId = null;
     private String incomingCallerId = null;
     private String incomingCallerName = null;
+
+    // Évite de spammer les dialogs
+    private boolean settingsDialogShownThisSession = false;
+    private boolean fullScreenDialogShownThisSession = false;
 
     private final Handler syncHandler = new Handler(Looper.getMainLooper());
     private final Runnable syncRunnable = new Runnable() {
@@ -86,6 +92,26 @@ public class MainActivity extends AppCompatActivity {
         public void run() {
             injectTokenSync();
             syncHandler.postDelayed(this, 1500);
+        }
+    };
+
+    // ✅ Reçoit le broadcast du service quand un appel se termine à distance (annulé, manqué, rejeté)
+    private final BroadcastReceiver callEndedReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String callId = intent.getStringExtra(IncomingCallService.EXTRA_REMOTE_CALL_ID);
+            if (callId != null && callId.equals(incomingCallId)) {
+                isCallActive = false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(false);
+                    setTurnScreenOn(false);
+                }
+                hasIncomingCallIntent = false;
+                incomingCallId = null;
+                incomingCallerId = null;
+                incomingCallerName = null;
+            }
         }
     };
 
@@ -98,13 +124,26 @@ public class MainActivity extends AppCompatActivity {
         requestNotificationPermission();
         maybeRequestFullScreenIntentPermission();
 
+        // ⚠️ IMPORTANT : ne JAMAIS appeler setShowWhenLocked(true) ici.
+        // On l'active UNIQUEMENT quand un appel est en cours (voir handleIntent).
+        // Sinon la discussion s'afficherait au-dessus de l'écran verrouillé (dangereux).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true);
-            setTurnScreenOn(true);
+            setShowWhenLocked(false);
+            setTurnScreenOn(false);
         }
 
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+
+        // Enregistre le receiver pour la fin d'appel distant
+        try {
+            IntentFilter filter = new IntentFilter(IncomingCallService.ACTION_CALL_REMOTE_ENDED);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(callEndedReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(callEndedReceiver, filter);
+            }
+        } catch (Exception ignored) {}
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#070B14"));
@@ -231,16 +270,90 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ============================================================
-    // Gestion des permissions
+    // DEMANDE DES PERMISSIONS — VERSION ROBUSTE
     // ============================================================
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean hasAsked = prefs.getBoolean("asked_notif_perm", false);
+
+        if (hasAsked) {
+            boolean canAsk = ActivityCompat.shouldShowRequestPermissionRationale(
+                    this, Manifest.permission.POST_NOTIFICATIONS);
+            if (!canAsk) {
+                // Refusée définitivement → le dialog settings sera affiché dans onResume
+                return;
+            }
+        } else {
+            prefs.edit().putBoolean("asked_notif_perm", true).apply();
+        }
+
+        ActivityCompat.requestPermissions(
+                this,
+                new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                NOTIF_PERM_REQ_CODE
+        );
+    }
+
+    private void checkNotificationPermissionOnResume() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean hasAsked = prefs.getBoolean("asked_notif_perm", false);
+        if (!hasAsked) return;
+
+        boolean canAsk = ActivityCompat.shouldShowRequestPermissionRationale(
+                this, Manifest.permission.POST_NOTIFICATIONS);
+
+        if (!canAsk && !settingsDialogShownThisSession) {
+            settingsDialogShownThisSession = true;
+            showNotificationSettingsDialog();
+        }
+    }
+
+    private void showNotificationSettingsDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("Notifications désactivées")
+                .setMessage("Pour recevoir les appels et les messages de ZenoChat (bannière, sonnerie, vibration), autorisez les notifications dans les paramètres de l'application.")
+                .setPositiveButton("Ouvrir les paramètres", (d, w) -> {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                        i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            Intent i2 = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                            i2.setData(Uri.parse("package:" + getPackageName()));
+                            startActivity(i2);
+                        } catch (Exception ignored) {}
+                    }
+                })
+                .setNegativeButton("Plus tard", (d, w) -> {})
+                .show();
+    }
+
     private void maybeRequestFullScreenIntentPermission() {
         if (Build.VERSION.SDK_INT >= 34) {
             try {
                 NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null && !nm.canUseFullScreenIntent()) {
+                    if (fullScreenDialogShownThisSession) return;
+                    fullScreenDialogShownThisSession = true;
+
                     AlertDialog.Builder b = new AlertDialog.Builder(this);
                     b.setTitle("Appels entrants");
-                    b.setMessage("Pour recevoir les appels ZenoChat en plein écran, autorisez les notifications plein écran.");
+                    b.setMessage("Pour recevoir les appels ZenoChat en plein écran quand le téléphone est verrouillé, autorisez les notifications plein écran.");
                     b.setPositiveButton("Autoriser", (d, w) -> {
                         try {
                             Intent i = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
@@ -289,10 +402,18 @@ public class MainActivity extends AppCompatActivity {
             }
             pendingPermissionRequest = null;
         }
+        if (requestCode == NOTIF_PERM_REQ_CODE) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                // Permission accordée → reset flag pour futures demandes
+                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                prefs.edit().putBoolean("asked_notif_perm", false).apply();
+            }
+            // Si refusée : hasAsked reste true. Au prochain lancement → dialogue settings
+        }
     }
 
     // ============================================================
-    // Canaux + demandes de permission
+    // CANAL MESSAGES
     // ============================================================
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -325,21 +446,8 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(
-                        this,
-                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                        2001
-                );
-            }
-        }
-    }
-
     // ============================================================
-    // Notification de test
+    // NOTIFICATION DE TEST
     // ============================================================
     private void showLocalTestNotification() {
         runOnUiThread(() -> {
@@ -347,6 +455,7 @@ public class MainActivity extends AppCompatActivity {
             if (!hasNotificationPermission()) {
                 requestNotificationPermission();
                 Toast.makeText(MainActivity.this, "Autorisez les notifications pour ZenoChat", Toast.LENGTH_LONG).show();
+                return;
             }
 
             Intent openIntent = new Intent(MainActivity.this, MainActivity.class);
@@ -435,7 +544,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ============================================================
-    // Appels : audio focus + sonnerie + vibration
+    // MODE AUDIO APPEL
     // ============================================================
     private void enterCallAudioMode() {
         try {
@@ -506,7 +615,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ============================================================
-    // Navigation / intention
+    // NAVIGATION / INTENT
     // ============================================================
     private void loadStartUrl() {
         if (webView == null) return;
@@ -542,6 +651,12 @@ public class MainActivity extends AppCompatActivity {
         String callAction = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ACTION);
 
         if (callId != null && !callId.isEmpty() && "incoming".equals(callAction)) {
+            // ✅ Appel entrant → activer showWhenLocked
+            isCallActive = true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            }
             incomingCallId = callId;
             incomingCallerId = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_CHAT_ID);
             incomingCallerName = intent.getStringExtra(ZenoFirebaseMessagingService.EXTRA_SENDER_NAME);
@@ -551,6 +666,13 @@ public class MainActivity extends AppCompatActivity {
             stopIncomingRingtone();
             dispatchPendingIncomingCall();
             return;
+        }
+
+        // ✅ Intent NON-appel : si aucun appel actif, désactiver showWhenLocked
+        //    → la discussion ne s'affiche plus jamais sur l'écran verrouillé
+        if (!isCallActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(false);
+            setTurnScreenOn(false);
         }
 
         String chatId = intent.getStringExtra("chat_id");
@@ -608,6 +730,10 @@ public class MainActivity extends AppCompatActivity {
         syncHandler.removeCallbacks(syncRunnable);
         syncHandler.post(syncRunnable);
         injectTokenSync();
+
+        // Vérifie l'état des permissions
+        checkNotificationPermissionOnResume();
+        maybeRequestFullScreenIntentPermission();
     }
 
     @Override
@@ -666,6 +792,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         syncHandler.removeCallbacks(syncRunnable);
+        try { unregisterReceiver(callEndedReceiver); } catch (Exception ignored) {}
+
         if (incomingCallId != null && !incomingCallId.isEmpty()) {
             IncomingCallService.stop(MainActivity.this, incomingCallId);
         } else {
@@ -680,7 +808,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ============================================================
-    // Pont JS
+    // PONT JS
     // ============================================================
     private class AndroidBridge {
         @JavascriptInterface
@@ -725,10 +853,14 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
-        // ===== Appels : contrôle audio natif =====
         @JavascriptInterface
         public void startCallAudio(final String callType) {
             runOnUiThread(() -> {
+                isCallActive = true;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(true);
+                    setTurnScreenOn(true);
+                }
                 IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
                 enterCallAudioMode();
@@ -741,6 +873,11 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void stopCallAudio() {
             runOnUiThread(() -> {
+                isCallActive = false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(false);
+                    setTurnScreenOn(false);
+                }
                 IncomingCallService.stop(MainActivity.this, incomingCallId);
                 leaveCallAudioMode();
             });
@@ -762,6 +899,11 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void acceptIncomingCallNative() {
             runOnUiThread(() -> {
+                isCallActive = true;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(true);
+                    setTurnScreenOn(true);
+                }
                 IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
                 enterCallAudioMode();
@@ -772,6 +914,11 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void rejectIncomingCallNative() {
             runOnUiThread(() -> {
+                isCallActive = false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(false);
+                    setTurnScreenOn(false);
+                }
                 IncomingCallService.stop(MainActivity.this, incomingCallId);
                 stopIncomingRingtone();
                 leaveCallAudioMode();
