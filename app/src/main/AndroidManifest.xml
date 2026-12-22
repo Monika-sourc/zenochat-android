@@ -16,7 +16,7 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Appels entrants plein écran (type WhatsApp) -->
+    <!-- Appels entrants plein écran -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -60,6 +60,12 @@
             </intent-filter>
         </service>
 
+        <!-- ✅ Service de sonnerie d'appel en boucle (écran verrouillé + déverrouillé) -->
+        <service
+            android:name=".IncomingCallService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall|microphone|camera" />
+
         <receiver
             android:name=".NotificationReplyReceiver"
             android:exported="false" />
@@ -75,11 +81,6 @@
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_color"
             android:resource="@color/zc_primary" />
-
-        <!-- Canal d'appel par défaut (créé aussi dans le service) -->
-        <meta-data
-            android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="zenochat_messages" />
 
     </application>
 </manifest>
