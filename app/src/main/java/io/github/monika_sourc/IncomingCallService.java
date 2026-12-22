@@ -37,7 +37,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
-public class CallRingingService extends Service {
+public class IncomingCallService extends Service {
 
     public static final String ACTION_START_RINGING = "io.github.monika_sourc.twa.ACTION_START_RINGING";
     public static final String ACTION_STOP_RINGING = "io.github.monika_sourc.twa.ACTION_STOP_RINGING";
@@ -64,10 +64,13 @@ public class CallRingingService extends Service {
     private boolean ringing = false;
     private int currentNotifId = 0;
 
+    // ============================================================
+    // MÉTHODES STATIQUES COMPATIBLES AVEC MainActivity (843 lignes)
+    // ============================================================
     public static void start(Context ctx, String callId, String callerId, String callerName,
                              String callType, String avatarColor, int notifId) {
         if (ctx == null || callId == null || callId.isEmpty()) return;
-        Intent i = new Intent(ctx, CallRingingService.class);
+        Intent i = new Intent(ctx, IncomingCallService.class);
         i.setAction(ACTION_START_RINGING);
         i.putExtra(EXTRA_CALL_ID, callId);
         i.putExtra(EXTRA_CALLER_ID, callerId);
@@ -82,15 +85,38 @@ public class CallRingingService extends Service {
         }
     }
 
-    public static void stop(Context ctx) {
-        if (ctx == null) return;
-        try {
-            Intent i = new Intent(ctx, CallRingingService.class);
-            i.setAction(ACTION_STOP_RINGING);
-            ctx.stopService(i);
-        } catch (Exception ignored) {}
+    public static void start(Context ctx, String callId, String callerId, String callerName, String callType) {
+        int notifId = (callId != null && !callId.isEmpty()) ? callId.hashCode() : 1001;
+        start(ctx, callId, callerId, callerName, callType, "#4f46e5", notifId);
     }
 
+    public static void start(Context ctx, String callId, String callerName, String callType) {
+        start(ctx, callId, "", callerName, callType);
+    }
+
+    public static void start(Context ctx, String callId) {
+        start(ctx, callId, "", "ZenoChat", "audio");
+    }
+
+    public static void stop(Context ctx, String callId) {
+        if (ctx == null) return;
+        try {
+            Intent i = new Intent(ctx, IncomingCallService.class);
+            i.setAction(ACTION_STOP_RINGING);
+            i.putExtra(EXTRA_CALL_ID, callId == null ? "" : callId);
+            ctx.startService(i);
+        } catch (Exception ignored) {
+            try { ctx.stopService(new Intent(ctx, IncomingCallService.class)); } catch (Exception ignored2) {}
+        }
+    }
+
+    public static void stop(Context ctx) {
+        stop(ctx, "");
+    }
+
+    // ============================================================
+    // CYCLE DE VIE DU SERVICE
+    // ============================================================
     @Override
     public void onCreate() {
         super.onCreate();
@@ -102,7 +128,7 @@ public class CallRingingService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            stopSelf();
+            stopEverything(currentNotifId);
             return START_NOT_STICKY;
         }
 
@@ -118,11 +144,20 @@ public class CallRingingService extends Service {
             String callerName = intent.getStringExtra(EXTRA_CALLER_NAME);
             String callType = intent.getStringExtra(EXTRA_CALL_TYPE);
             String avatarColor = intent.getStringExtra(EXTRA_AVATAR_COLOR);
-            int notifId = intent.getIntExtra(EXTRA_NOTIF_ID, (callId != null ? callId.hashCode() : 1001));
+            int notifId = intent.getIntExtra(EXTRA_NOTIF_ID,
+                    (callId != null && !callId.isEmpty()) ? callId.hashCode() : 1001);
 
             if (callId == null || callId.isEmpty()) {
-                stopSelf();
+                stopEverything(notifId);
                 return START_NOT_STICKY;
+            }
+
+            // Si on reçoit un autre appel alors qu'un autre sonne déjà, on arrête l'ancien
+            if (currentNotifId != 0 && currentNotifId != notifId) {
+                try {
+                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.cancel(currentNotifId);
+                } catch (Exception ignored) {}
             }
 
             currentNotifId = notifId;
@@ -139,6 +174,9 @@ public class CallRingingService extends Service {
         return START_NOT_STICKY;
     }
 
+    // ============================================================
+    // CANAL DE NOTIFICATION APPEL
+    // ============================================================
     private void createCallChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -154,7 +192,6 @@ public class CallRingingService extends Service {
                 ch.setDescription("Appels entrants ZenoChat");
                 ch.enableLights(true);
                 ch.setLightColor(Color.parseColor("#10B981"));
-                // Son et vibration gérés en boucle par le service
                 ch.enableVibration(false);
                 ch.setSound(null, null);
                 ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -264,6 +301,9 @@ public class CallRingingService extends Service {
         return ("" + parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
     }
 
+    // ============================================================
+    // SONNERIE + VIBRATION EN BOUCLE
+    // ============================================================
     private void startRingtoneAndVibration() {
         stopRingtoneAndVibrationOnly();
         ringing = true;
@@ -311,6 +351,9 @@ public class CallRingingService extends Service {
         } catch (Exception ignored) {}
     }
 
+    // ============================================================
+    // SURVEILLANCE DE L'APPEL (arrêt si annulé / rejeté / décroché)
+    // ============================================================
     private void startPollingCallStatus(String callId, int notifId) {
         if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
 
