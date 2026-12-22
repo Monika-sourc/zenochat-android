@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -21,6 +22,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 
@@ -60,6 +62,7 @@ public class IncomingCallService extends Service {
 
     private MediaPlayer ringtonePlayer;
     private Vibrator vibrator;
+    private PowerManager.WakeLock wakeLock;
     private Handler mainHandler;
     private Runnable pollRunnable;
     private Runnable timeoutRunnable;
@@ -166,7 +169,18 @@ public class IncomingCallService extends Service {
             currentCallId = callId;
 
             Notification notif = buildCallNotification(callId, callerId, callerName, callType, avatarColor, notifId);
-            startForeground(notifId, notif);
+
+            // ✅ Démarre en foreground avec type explicite (évite le crash Android 14+)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(notifId, notif);
+                }
+            } catch (Exception e) {
+                // Fallback sans type si le constructeur refuse
+                try { startForeground(notifId, notif); } catch (Exception ignored) {}
+            }
 
             startRingtoneAndVibration();
             startPollingCallStatus(callId, notifId);
@@ -195,7 +209,7 @@ public class IncomingCallService extends Service {
                 ch.setDescription("Appels entrants ZenoChat");
                 ch.enableLights(true);
                 ch.setLightColor(Color.parseColor("#10B981"));
-                // Son et vibration gérés en boucle par MediaPlayer/Vibrator
+                // Son + vibration gérés en boucle par MediaPlayer/Vibrator
                 ch.enableVibration(false);
                 ch.setSound(null, null);
                 ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -215,6 +229,12 @@ public class IncomingCallService extends Service {
                                                 String callType, String avatarColor, int notifId) {
         Context ctx = getApplicationContext();
 
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+
+        // Intent "incoming" (ouvre l'écran d'appel)
         Intent fullIntent = new Intent(ctx, MainActivity.class);
         fullIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -223,13 +243,20 @@ public class IncomingCallService extends Service {
         fullIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_CHAT_ID, callerId);
         fullIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_SENDER_NAME, callerName);
         fullIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ACTION, "incoming");
-
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            piFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
         PendingIntent fullScreenPi = PendingIntent.getActivity(ctx, notifId, fullIntent, piFlags);
 
+        // Intent "accept" (décroche immédiatement au clic sur Vidéo/Audio)
+        Intent acceptIntent = new Intent(ctx, MainActivity.class);
+        acceptIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        acceptIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ID, callId);
+        acceptIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_CHAT_ID, callerId);
+        acceptIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_SENDER_NAME, callerName);
+        acceptIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ACTION, "accept");
+        PendingIntent acceptPi = PendingIntent.getActivity(ctx, notifId + 3, acceptIntent, piFlags);
+
+        // Intent "reject" (décline sans ouvrir l'app)
         Intent rejectIntent = new Intent(ctx, NotificationReplyReceiver.class);
         rejectIntent.setAction(ZenoFirebaseMessagingService.ACTION_CALL_REJECT);
         rejectIntent.putExtra(ZenoFirebaseMessagingService.EXTRA_CALL_ID, callId);
@@ -260,7 +287,7 @@ public class IncomingCallService extends Service {
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
                 .addAction(R.drawable.ic_stat_zenochat, "Décliner", rejectPi)
-                .addAction(R.drawable.ic_stat_zenochat, acceptLabel, fullScreenPi)
+                .addAction(R.drawable.ic_stat_zenochat, acceptLabel, acceptPi)
                 .build();
     }
 
@@ -306,11 +333,35 @@ public class IncomingCallService extends Service {
     }
 
     // ============================================================
-    // SONNERIE + VIBRATION EN BOUCLE
+    // RÉVEIL ÉCRAN + SONNERIE + VIBRATION EN BOUCLE
     // ============================================================
+    private void acquireWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            releaseWakeLock();
+            int flags = PowerManager.FULL_WAKE_LOCK
+                    | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                    | PowerManager.ON_AFTER_RELEASE;
+            wakeLock = pm.newWakeLock(flags, "ZenoChat:IncomingCallWakeLock");
+            wakeLock.acquire(MAX_RING_DURATION_MS);
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseWakeLock() {
+        try {
+            if (wakeLock != null) {
+                if (wakeLock.isHeld()) wakeLock.release();
+                wakeLock = null;
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void startRingtoneAndVibration() {
         stopRingtoneAndVibrationOnly();
         ringing = true;
+
+        acquireWakeLock();
 
         try {
             Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
@@ -343,6 +394,7 @@ public class IncomingCallService extends Service {
 
     private void stopRingtoneAndVibrationOnly() {
         ringing = false;
+        releaseWakeLock();
         try {
             if (ringtonePlayer != null) {
                 if (ringtonePlayer.isPlaying()) ringtonePlayer.stop();
@@ -356,7 +408,7 @@ public class IncomingCallService extends Service {
     }
 
     // ============================================================
-    // SURVEILLANCE DE L'APPEL
+    // SURVEILLANCE DE L'APPEL (arrêt si annulé / rejeté / décroché)
     // ============================================================
     private void startPollingCallStatus(String callId, int notifId) {
         if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
@@ -434,8 +486,6 @@ public class IncomingCallService extends Service {
             if (timeoutRunnable != null) mainHandler.removeCallbacks(timeoutRunnable);
         }
 
-        // ✅ Prévient MainActivity que l'appel s'est terminé à distance
-        //    (pour désactiver showWhenLocked et éviter d'afficher la discussion sur lockscreen)
         if (callId != null && !callId.isEmpty()) {
             try {
                 Intent endIntent = new Intent(ACTION_CALL_REMOTE_ENDED);
